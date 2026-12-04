@@ -5,7 +5,7 @@ Implementation: [eeprom.c](eeprom.c.md)
 
 ## What it does
 
-Declares byte-level access to the chip's 256-byte data EEPROM, which keeps its contents through power-off. The motherboard uses it for the daughter database, and the real daughter identity storage can use it too.
+Declares byte-level access to the chip's 256-byte data EEPROM, which keeps its contents through power-off. Each daughter reads its I2C address and input type from it, written when the board was programmed (see [config.c](../daughterboard/config.c.md)). The motherboard no longer uses it, and `eeprom_write_byte()` currently has no caller; it stays available for future use.
 
 ## Inputs and outputs
 

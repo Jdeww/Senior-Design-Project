@@ -20,7 +20,10 @@
 #define USB_PID                 0x003Fu
 #define USB_DEVICE_RELEASE      0x0100u     /* bcdDevice, version 1.00 */
 
-#define USB_MAX_POWER_MA        100u        /* PLACEHOLDER: whole chain, measured */
+/* 200 mA covers the motherboard and a full chain of daughters. It is requested
+ * once and never changed, because changing it means dropping the USB connection.
+ * The real draw still has to be measured against it (see DriverDocs/TODO.md). */
+#define USB_MAX_POWER_MA        200u
 
 #define CONFIG_DESC_TOTAL_LEN   41u         /* 9 + 9 + 9 + 7 + 7 */
 

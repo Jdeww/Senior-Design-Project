@@ -18,7 +18,7 @@
 
 typedef enum {
     I2C_OK = 0,
-    I2C_NACK,           /* no ACK; expected from HELLO at the end of the chain */
+    I2C_NACK,           /* no ACK; expected when probing an unused address     */
     I2C_TIMEOUT,
     I2C_COLLISION,
     I2C_BUS_STUCK,

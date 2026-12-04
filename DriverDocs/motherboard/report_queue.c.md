@@ -13,9 +13,9 @@ The function-level inputs and outputs are listed in [report_queue.h](report_queu
 
 | Report | Bytes |
 |---|---|
-| Input event | `[01][position][index][value]` |
-| Attach | `[02][position][id_hi][id_lo][type][input count]` |
-| Detach | `[03][position][id_hi][id_lo]` |
+| Input event | `[01][slot][index][value]` |
+| Attach | `[02][slot][id_hi][id_lo][type][input count]`; the ID is the board's I2C address, so `id_hi` is 0x00 |
+| Detach | `[03][slot][id_hi][id_lo]` |
 | Chain reset | `[04]` |
 | Chain complete | `[05][board count]` |
 | Firmware version | `[06][version]` |

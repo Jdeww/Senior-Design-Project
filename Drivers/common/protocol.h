@@ -4,7 +4,8 @@
  * Both firmwares include this file, so every byte value, address and timing
  * that the two sides must agree on lives here and nowhere else.
  *
- * Source: "Macro Pad Firmware Driver Summary" (Oct 30, 2026).
+ * Sources: "Macro Pad Firmware Driver Summary" (updated Dec 4, 2026), and the
+ * Final Design Review slides (Dec 2026) for input counts and pins.
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
@@ -14,7 +15,7 @@
 /* ------------------------------------------------------------------------ */
 /* Firmware                                                                 */
 /* ------------------------------------------------------------------------ */
-#define FW_VERSION                  0x01u
+#define FW_VERSION                  0x02u   /* 2 = fixed addresses           */
 
 /* ------------------------------------------------------------------------ */
 /* I2C bus                                                                  */
@@ -22,57 +23,26 @@
 /* 100 kHz is more forgiving of pogo pins and long chains. */
 #define I2C_BUS_HZ                  100000UL
 
-#define I2C_ADDR_GENERAL_CALL       0x00u   /* RESET_CHAIN is sent here      */
-#define I2C_ADDR_DISCOVERY          0x2Fu   /* unregistered daughters        */
-#define I2C_ADDR_POS_BASE           0x30u   /* registered: 0x30 + position   */
+/* Each daughter has its own fixed 7-bit address, written to its EEPROM when it
+ * is programmed. 0x00..0x07 and 0x78..0x7F are reserved by the I2C standard. */
+#define I2C_ADDR_MIN                0x08u
+#define I2C_ADDR_MAX                0x77u
+#define I2C_ADDR_IS_VALID(a)        (((a) >= I2C_ADDR_MIN) && ((a) <= I2C_ADDR_MAX))
 
-#define CHAIN_MAX_POSITIONS         4u      /* positions 1..4 = 0x31..0x34   */
-#define POSITION_MOTHERBOARD        0u      /* its own keys, in reports only */
-
-#define I2C_ADDR_FOR_POS(pos)       ((uint8_t)(I2C_ADDR_POS_BASE + (pos)))
-
-/* ------------------------------------------------------------------------ */
-/* Handshake messages (motherboard -> daughter)                             */
-/* ------------------------------------------------------------------------ */
-#define MSG_RESET_CHAIN             0xA4u   /* [A4]               to 0x00    */
-#define MSG_HELLO                   0xB0u   /* [B0][mb_hi][mb_lo] to 0x2F    */
-#define MSG_ACCEPT                  0xA1u   /* [A1][id_hi][id_lo][position]  */
-#define MSG_REGENERATE              0xA2u   /* [A2][id_hi][id_lo]            */
-
-#define MSG_RESET_CHAIN_LEN         1u
-#define MSG_HELLO_LEN               3u
-#define MSG_ACCEPT_LEN              4u
-#define MSG_REGENERATE_LEN          3u
+/* Boards found on the bus are given slots 1..4 in the order they are found.
+ * Slot 0 is the motherboard's own keys and only appears in reports. */
+#define MAX_SLOTS                   4u
+#define SLOT_MOTHERBOARD            0u
 
 /* ------------------------------------------------------------------------ */
-/* HELLO reply (daughter -> motherboard, 8 bytes read from 0x2F)            */
-/*   [flag][id_hi][id_lo][type][~flag][~id_hi][~id_lo][~type]               */
+/* Daughter register map (at the board's own address)                       */
 /* ------------------------------------------------------------------------ */
-#define REPLY_LEN                   8u
-
-#define REPLY_FLAG_SEEN             0u      /* joined this motherboard before */
-#define REPLY_FLAG_NEW              1u      /* fresh random ID                */
-
-#define REPLY_IDX_FLAG              0u
-#define REPLY_IDX_ID_HI             1u
-#define REPLY_IDX_ID_LO             2u
-#define REPLY_IDX_TYPE              3u
-#define REPLY_IDX_COMPLEMENT        4u      /* bytes 4..7 = ~bytes 0..3      */
-
-/* IDs a daughter must never use (random ID generator rejects these). */
-#define ID_INVALID_LOW              0x0000u
-#define ID_INVALID_HIGH             0xFFFFu
-
-/* ------------------------------------------------------------------------ */
-/* Daughter register map (at 0x30 + position)                               */
-/* ------------------------------------------------------------------------ */
-#define REG_INPUT_TYPE              0x00u   /* 1..4, 0 = nothing fitted      */
+#define REG_INPUT_TYPE              0x00u   /* 1..4                          */
 #define REG_INPUT_COUNT             0x01u
 #define REG_FW_VERSION              0x02u
-#define REG_ID_HI                   0x03u
-#define REG_ID_LO                   0x04u
+#define REG_ID_HI                   0x03u   /* always 0x00                   */
+#define REG_ID_LO                   0x04u   /* the board's own I2C address   */
 #define REG_EVENTS                  0x05u   /* [count] then [index][value]...*/
-#define REG_POSITION                0x06u
 #define REG_SNAPSHOT_BASE           0x20u   /* 0x20 + n = current value of n */
 #define SNAPSHOT_MAX                8u      /* registers 0x20..0x27          */
 
@@ -83,6 +53,14 @@
  * byte and NACKs it to end the read. */
 
 /* ------------------------------------------------------------------------ */
+/* Daughter configuration in its data EEPROM, written at programming         */
+/* ------------------------------------------------------------------------ */
+#define CFG_EE_MAGIC                0x00u   /* holds CFG_MAGIC when set up   */
+#define CFG_EE_I2C_ADDR             0x01u
+#define CFG_EE_INPUT_TYPE           0x02u
+#define CFG_MAGIC                   0xC5u
+
+/* ------------------------------------------------------------------------ */
 /* Input types                                                              */
 /* ------------------------------------------------------------------------ */
 #define INPUT_TYPE_NONE             0u
@@ -90,36 +68,34 @@
 #define INPUT_TYPE_ENCODER          2u
 #define INPUT_TYPE_SLIDER           3u
 #define INPUT_TYPE_COCKPIT          4u
+#define INPUT_TYPE_IS_VALID(t)      (((t) >= INPUT_TYPE_KEYS) && ((t) <= INPUT_TYPE_COCKPIT))
 
+/* One PCB, one input family fitted per board. The motherboard has 8 keys. */
 #define INPUT_COUNT_KEYS            8u
-#define INPUT_COUNT_ENCODER         2u      /* 0 = detent count, 1 = button  */
-#define INPUT_COUNT_SLIDER          1u
-/* Cockpit count = number of switches fitted (OPEN QUESTION, per board).    */
+#define ENCODER_COUNT               3u      /* encoders per board            */
+#define INPUT_COUNT_ENCODER         6u      /* a detent count + button each  */
+#define INPUT_COUNT_SLIDER          2u
+#define INPUT_COUNT_COCKPIT         4u      /* all three-position            */
 
-#define ENCODER_IDX_DETENTS         0u      /* signed 8-bit detents          */
-#define ENCODER_IDX_BUTTON          1u
+/* Encoder indices are interleaved: encoder n (0..2) reports its signed 8-bit
+ * detent count at 2n and its button at 2n + 1. A positive count means A led B. */
+#define ENCODER_IDX_DETENTS(n)      ((uint8_t)((n) * 2u))
+#define ENCODER_IDX_BUTTON(n)       ((uint8_t)(((n) * 2u) + 1u))
+#define ENCODER_IDX_IS_BUTTON(i)    (((i) & 1u) != 0u)
 
-/* ID resistor -> 8-bit ADC windows (10k pull-up to 3.3 V, resistor to GND) */
-#define ADC_WIN_KEYS_MIN            22u
-#define ADC_WIN_KEYS_MAX            64u     /* 2.0 kOhm                      */
-#define ADC_WIN_ENCODER_MIN         65u
-#define ADC_WIN_ENCODER_MAX         106u    /* 4.99 kOhm                     */
-#define ADC_WIN_SLIDER_MIN          107u
-#define ADC_WIN_SLIDER_MAX          149u    /* 10 kOhm                       */
-#define ADC_WIN_COCKPIT_MIN         150u
-#define ADC_WIN_COCKPIT_MAX         191u    /* 20 kOhm                       */
-#define ADC_WIN_SPARE_MIN           192u
-#define ADC_WIN_SPARE_MAX           233u    /* 49.9 kOhm, not yet assigned   */
-#define ADC_WIN_NONE_MIN            234u    /* open: nothing fitted          */
+/* Cockpit switch values: the position the switch is in. */
+#define COCKPIT_POS_1               1u
+#define COCKPIT_POS_2               2u
+#define COCKPIT_POS_3               3u
 
 /* ------------------------------------------------------------------------ */
 /* USB reports (device -> PC, 8 bytes, unused bytes 0)                      */
 /* ------------------------------------------------------------------------ */
 #define USB_REPORT_LEN              8u
 
-#define RPT_INPUT_EVENT             0x01u   /* [01][pos][index][value]       */
-#define RPT_ATTACH                  0x02u   /* [02][pos][id_hi][id_lo][type][count] */
-#define RPT_DETACH                  0x03u   /* [03][pos][id_hi][id_lo]       */
+#define RPT_INPUT_EVENT             0x01u   /* [01][slot][index][value]      */
+#define RPT_ATTACH                  0x02u   /* [02][slot][00][addr][type][count] */
+#define RPT_DETACH                  0x03u   /* [03][slot][00][addr]          */
 #define RPT_CHAIN_RESET             0x04u   /* [04]                          */
 #define RPT_CHAIN_COMPLETE          0x05u   /* [05][board count]             */
 #define RPT_FW_VERSION              0x06u   /* [06][version], answers 0x11   */
@@ -131,31 +107,26 @@
 #define USB_HID_USAGE_PAGE          0xFF00u /* vendor-defined                */
 
 /* ------------------------------------------------------------------------ */
-/* EEPROM                                                                   */
-/* ------------------------------------------------------------------------ */
-#define EEPROM_MAGIC                0xA5u
-#define EEPROM_ENTRY_LEN            4u
-#define EEPROM_MAX_ENTRIES          60u     /* oldest replaced when full     */
-
-/* ------------------------------------------------------------------------ */
 /* Timing (ms unless noted)                                                 */
 /* ------------------------------------------------------------------------ */
 #define TICK_MS                     1u      /* Timer2 system tick            */
 #define KEY_DEBOUNCE_SCANS          5u      /* 5 matching 1 ms scans         */
 
 /* Motherboard */
-#define POLL_INTERVAL_MS            5u      /* read events from each position*/
-#define HELLO_INTERVAL_MS           100u    /* look for a board at chain end */
+#define POLL_INTERVAL_MS            5u      /* read events from each board   */
+#define SCAN_INTERVAL_MS            5u      /* probe a few more addresses    */
+#define SCAN_PROBES_PER_STEP        8u      /* full sweep about every 70 ms  */
 #define I2C_TIMEOUT_MS              2u      /* every MSSP wait               */
-#define GATE_SETTLE_MS              1u      /* after ACCEPT                  */
-#define NACK_LIMIT                  2u      /* NACKs in a row -> re-enumerate*/
-#define REPLY_RETRIES               3u      /* bad complement -> re-read     */
+#define NACK_LIMIT                  2u      /* failed polls -> board removed */
 #define BUS_RECOVERY_CLOCKS         9u
 
 /* Daughter */
 #define COCKPIT_DEBOUNCE_MS         20u
-#define SLIDER_SAMPLE_MS            2u
+#define SLIDER_SAMPLE_MS            2u      /* each slider every 4 ms        */
 #define SLIDER_HYSTERESIS           2u      /* +/- counts                    */
-#define ENCODER_COUNTS_PER_DETENT   4u      /* OPEN QUESTION: check encoder  */
+#define ENCODER_REPORT_MS           5u      /* queue a detent count at most this often */
+/* PEC11L-4220F-S0015: 15 quadrature pulses and 30 detents per turn, so 60
+ * A/B edges per turn and 2 per detent. */
+#define ENCODER_COUNTS_PER_DETENT   2u
 
 #endif /* PROTOCOL_H */

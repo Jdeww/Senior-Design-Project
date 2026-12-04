@@ -1,13 +1,14 @@
 /*
  * main.c - Motherboard startup, interrupt handlers and main loop.
  *
- * The scanner for the motherboard's own key switches is not written yet.
- *
  * Build with BRINGUP_TICK_PIN defined to toggle the test pin in board.h on every
- * tick. A scope should show a 500 Hz square wave, 1 ms high and 1 ms low.
+ * tick. A scope should show a 500 Hz square wave, 1 ms high and 1 ms low. The
+ * test pin is a placeholder that shares RA1 with key 2, so test builds leave the
+ * key scanner out.
  */
 #include "motherboard/board.h"
 #include "motherboard/i2c_master.h"
+#include "motherboard/keys.h"
 #include "motherboard/module_manager.h"
 #include "motherboard/usb_app.h"
 #include "common/clock.h"
@@ -44,6 +45,8 @@ void main(void)
     BRINGUP_ANS = 0;
     BRINGUP_LAT = 0;
     BRINGUP_TRIS = 0;
+#else
+    keys_init();
 #endif
 
     tick_init();
@@ -53,16 +56,19 @@ void main(void)
     INTCONbits.GIEH = 1;
     INTCONbits.GIEL = 1;
 
-    /* Before the chain, so the PC can enumerate the device while boards are
-     * being registered. From here on the USB interrupt answers the PC even
-     * while the main loop is blocked. */
+    /* Before the scan, so the PC can enumerate the device while boards are
+     * being found. From here on the USB interrupt answers the PC even while the
+     * main loop is blocked. */
     usb_app_init();
 
-    /* This uses the tick for I2C and EEPROM timeouts, so interrupts must be on. */
+    /* This uses the tick for I2C timeouts, so interrupts must be on. */
     module_manager_init();
 
     for (;;) {
         usb_app_task();
+#ifndef BRINGUP_TICK_PIN
+        keys_task();
+#endif
         module_manager_task();
 
 #ifdef BRINGUP_TICK_PIN

@@ -16,7 +16,7 @@ Almost every function returns one of these:
 | Status | Meaning |
 |---|---|
 | `I2C_OK` | Worked |
-| `I2C_NACK` | Nothing acknowledged. This is normal for HELLO at the end of the chain. |
+| `I2C_NACK` | Nothing acknowledged. This is normal when the scan probes an unused address. |
 | `I2C_TIMEOUT` | The hardware did not finish in time |
 | `I2C_COLLISION` | The bus did not match what the master was driving |
 | `I2C_BUS_STUCK` | Recovery failed; a line is still held low |

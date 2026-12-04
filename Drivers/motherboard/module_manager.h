@@ -1,14 +1,14 @@
 /*
- * module_manager.h - Keeps the chain running: polls each board for events, turns
- * them into reports for the PC, looks for new boards, and rebuilds the chain when
- * a board drops out.
+ * module_manager.h - Keeps the boards running: polls each one for events, turns
+ * them into reports for the PC, scans for boards being plugged in, and removes
+ * boards that stop answering.
  *
  * Main loop only. The system tick must be running with interrupts enabled first.
  */
 #ifndef MODULE_MANAGER_H
 #define MODULE_MANAGER_H
 
-/* Call once at boot. Loads the database and registers the chain. */
+/* Call once at boot. Scans every address and queues the start-up reports. */
 void module_manager_init(void);
 
 /* Call on every main loop pass. Does its own timing. */

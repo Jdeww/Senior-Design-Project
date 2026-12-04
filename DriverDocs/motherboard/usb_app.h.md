@@ -40,4 +40,4 @@ void main(void)
 
 `usb_app_init()` turns on interrupt priorities and high-priority interrupts as a side effect, because the stack's attach function does this.
 
-Call it before `module_manager_init()`. The stack runs in the interrupt, so the PC can enumerate the device while the chain is still being registered.
+Call it before `module_manager_init()`. The stack runs in the interrupt, so the PC can enumerate the device during the start-up address scan.

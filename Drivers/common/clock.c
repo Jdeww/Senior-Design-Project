@@ -22,7 +22,8 @@
 #pragma config PBADEN = OFF         /* PORTB starts digital                      */
 #pragma config MCLRE = ON           /* needs a pull-up on the MCLR pin           */
 #pragma config STVREN = ON
-#pragma config LVP = OFF            /* RB5 stays I/O; program with MCLR high volts */
+#pragma config LVP = OFF            /* RB5 stays I/O; the PICkit 5 programs with
+                                       high voltage on MCLR                    */
 #pragma config XINST = OFF          /* XC8 does not support the extended set     */
 
 #if _XTAL_FREQ == 48000000UL

@@ -1,181 +1,134 @@
 /*
  * chain.c - See chain.h.
  *
- * Only one unregistered board can hear the bus at a time, because each board's
- * gate stays open until it is accepted. Registering boards one by one therefore
- * gives their positions in physical order.
+ * The hardware has no switch between boards, so every board hears every
+ * transaction. Each board having its own address is what keeps their replies
+ * apart. Physical order can't be detected; the PC identifies boards by address.
  */
-#include "motherboard/board.h"
 #include "motherboard/chain.h"
-#include "motherboard/daughter_db.h"
 #include "motherboard/daughter_protocol.h"
 #include "common/protocol.h"
-#include "common/system_tick.h"
 
-#define ENUMERATE_ATTEMPTS  3u  /* full passes before giving up until the next call */
-#define REGENERATE_LIMIT    5u  /* new IDs to ask one board for before giving up    */
+static chain_board_t s_slots[MAX_SLOTS];
+static uint8_t s_next_addr;
 
-typedef enum { STEP_ADDED, STEP_END_OF_CHAIN, STEP_FAILED } step_t;
-
-static chain_board_t s_boards[CHAIN_MAX_POSITIONS];
-static uint8_t s_count;
-
-/* Waits at least ms. The next tick can arrive almost immediately, hence the >. */
-static void wait_ms(uint8_t ms)
-{
-    uint8_t start = (uint8_t)g_ms;
-
-    while ((uint8_t)((uint8_t)g_ms - start) <= ms) {
-    }
-}
-
-static bool id_in_chain(uint16_t id)
+static bool address_in_table(uint8_t addr)
 {
     uint8_t i;
 
-    for (i = 0u; i < s_count; i++) {
-        if (s_boards[i].id == id) {
+    for (i = 0u; i < MAX_SLOTS; i++) {
+        if (s_slots[i].address == addr) {
             return true;
         }
     }
     return false;
 }
 
-/* The decision table from the Firmware Driver Summary, plus a check for the IDs
- * a board must never use. A reply reaching this point is known to be intact:
- *
- *   Flag     In database   In chain   Decision
- *   either   -             yes        REGENERATE: two boards claim one ID
- *   new      yes           no         REGENERATE: random ID clashed with a known board
- *   new      no            no         ACCEPT, add
- *   seen     yes           no         ACCEPT, update
- *   seen     no            no         ACCEPT, re-add
- */
-static bool should_accept(const dp_reply_t *reply)
+static uint8_t free_slot(void)
 {
-    if ((reply->id == ID_INVALID_LOW) || (reply->id == ID_INVALID_HIGH)) {
-        return false;
+    uint8_t i;
+
+    for (i = 0u; i < MAX_SLOTS; i++) {
+        if (s_slots[i].address == 0u) {
+            return (uint8_t)(i + 1u);
+        }
     }
-    if (id_in_chain(reply->id)) {
-        return false;
-    }
-    return !((reply->flag == REPLY_FLAG_NEW) && db_contains(reply->id));
+    return 0u;
 }
 
-static step_t register_board(uint8_t position)
+/* Probes one address and adds the board if it answers properly. Returns its
+ * slot, or 0. */
+static uint8_t try_address(uint8_t addr)
 {
-    dp_reply_t reply;
     dp_info_t info;
-    i2c_status_t status;
-    uint8_t regenerated = 0u;
+    uint8_t slot;
 
-    status = dp_hello(db_mb_id());
-    if (status == I2C_NACK) {
-        return STEP_END_OF_CHAIN;
+    if (address_in_table(addr) || (dp_probe(addr) != I2C_OK)) {
+        return 0u;
     }
-    if (status != I2C_OK) {
-        return STEP_FAILED;
+    /* A board that ACKs but reads back wrongly isn't added. The next sweep will
+     * try it again. */
+    if (dp_read_info(addr, &info) != I2C_OK) {
+        return 0u;
     }
+    slot = free_slot();
+    if (slot == 0u) {
+        return 0u;
+    }
+    s_slots[slot - 1u].address = addr;
+    s_slots[slot - 1u].type = info.type;
+    s_slots[slot - 1u].input_count = info.count;
+    s_slots[slot - 1u].fw_version = info.fw_version;
+    return slot;
+}
 
-    for (;;) {
-        if (dp_read_reply(&reply) != I2C_OK) {
-            return STEP_FAILED;
-        }
-        if (should_accept(&reply)) {
+static void advance(void)
+{
+    s_next_addr = (s_next_addr >= I2C_ADDR_MAX) ? I2C_ADDR_MIN : (uint8_t)(s_next_addr + 1u);
+}
+
+void chain_init(void)
+{
+    uint8_t i;
+
+    for (i = 0u; i < MAX_SLOTS; i++) {
+        s_slots[i].address = 0u;
+    }
+    s_next_addr = I2C_ADDR_MIN;
+}
+
+void chain_scan_all(void)
+{
+    uint8_t addr;
+
+    for (addr = I2C_ADDR_MIN; addr <= I2C_ADDR_MAX; addr++) {
+        if (free_slot() == 0u) {
             break;
         }
-        if ((regenerated >= REGENERATE_LIMIT) || (dp_regenerate(reply.id) != I2C_OK)) {
-            return STEP_FAILED;
-        }
-        regenerated++;
+        (void)try_address(addr);
     }
-
-    if (dp_accept(reply.id, position) != I2C_OK) {
-        return STEP_FAILED;
-    }
-    wait_ms(GATE_SETTLE_MS);
-
-    /* Confirms that this board really moved to its new address. */
-    if ((dp_read_info(position, &info) != I2C_OK) || (info.id != reply.id)) {
-        return STEP_FAILED;
-    }
-
-    s_boards[position - 1u].id = reply.id;
-    s_boards[position - 1u].type = info.type;
-    s_boards[position - 1u].input_count = info.count;
-    s_boards[position - 1u].fw_version = info.fw_version;
-    s_count = position;
-
-    /* A failed save only means this board may look new next time, which the
-     * decision table handles, so it should not stop the board being used. */
-    (void)db_save(reply.id, info.type, position);
-
-    return STEP_ADDED;
+    s_next_addr = I2C_ADDR_MIN;
 }
 
-static bool enumerate_once(void)
+uint8_t chain_scan_step(uint8_t probes)
 {
-    i2c_status_t status;
-    step_t step;
+    uint8_t slot;
 
-    s_count = 0u;
-
-    /* A NACK means no boards are connected, which is not a failure. */
-    status = dp_reset_chain();
-    if ((status != I2C_OK) && (status != I2C_NACK)) {
-        return false;
-    }
-    wait_ms(GATE_SETTLE_MS);
-
-    while (s_count < CHAIN_MAX_POSITIONS) {
-        step = register_board((uint8_t)(s_count + 1u));
-        if (step == STEP_END_OF_CHAIN) {
-            return true;
-        }
-        if (step == STEP_FAILED) {
-            s_count = 0u;
-            return false;
+    while ((probes > 0u) && (free_slot() != 0u)) {
+        slot = try_address(s_next_addr);
+        advance();
+        probes--;
+        if (slot != 0u) {
+            return slot;
         }
     }
-    return true;
+    return 0u;
 }
 
-bool chain_enumerate(void)
+void chain_remove(uint8_t slot)
 {
-    uint8_t attempt;
-
-    for (attempt = 0u; attempt < ENUMERATE_ATTEMPTS; attempt++) {
-        if (enumerate_once()) {
-            return true;
-        }
+    if ((slot >= 1u) && (slot <= MAX_SLOTS)) {
+        s_slots[slot - 1u].address = 0u;
     }
-    return false;
-}
-
-chain_append_t chain_append(void)
-{
-    step_t step;
-
-    if (s_count >= CHAIN_MAX_POSITIONS) {
-        return CHAIN_NO_CHANGE;
-    }
-
-    step = register_board((uint8_t)(s_count + 1u));
-    if (step == STEP_ADDED) {
-        return CHAIN_ADDED;
-    }
-    return (step == STEP_END_OF_CHAIN) ? CHAIN_NO_CHANGE : CHAIN_ERROR;
 }
 
 uint8_t chain_count(void)
 {
-    return s_count;
+    uint8_t i;
+    uint8_t n = 0u;
+
+    for (i = 0u; i < MAX_SLOTS; i++) {
+        if (s_slots[i].address != 0u) {
+            n++;
+        }
+    }
+    return n;
 }
 
-const chain_board_t *chain_get(uint8_t position)
+const chain_board_t *chain_get(uint8_t slot)
 {
-    if ((position < 1u) || (position > s_count)) {
+    if ((slot < 1u) || (slot > MAX_SLOTS) || (s_slots[slot - 1u].address == 0u)) {
         return 0;
     }
-    return &s_boards[position - 1u];
+    return &s_slots[slot - 1u];
 }

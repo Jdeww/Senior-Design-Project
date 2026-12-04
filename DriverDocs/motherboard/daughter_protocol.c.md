@@ -5,7 +5,7 @@ Interface: [daughter_protocol.h](daughter_protocol.h.md)
 
 ## What it does
 
-Turns protocol actions into I2C traffic. It builds the handshake messages, checks replies for corruption, and unpacks register data into structures. It doesn't touch hardware directly; everything goes through [i2c_master.c](i2c_master.c.md).
+Turns protocol actions into I2C traffic: probing an address, and reading a board's registers and events into structures. It doesn't touch hardware directly; everything goes through [i2c_master.c](i2c_master.c.md).
 
 ## Inputs and outputs
 
@@ -13,30 +13,17 @@ The function-level inputs and outputs are listed in [daughter_protocol.h](daught
 
 | Direction | Item | Use |
 |---|---|---|
-| Input | `protocol.h` | Message bytes, addresses, registers and limits |
-| Input | Bytes read through `i2c_master` | Replies, registers and events from daughters |
+| Input | `protocol.h` | Address range, registers and limits |
+| Input | Bytes read through `i2c_master` | Registers and events from daughters |
 | Output | Calls to `i2c_master` | All bus traffic |
 
 ## How it works
 
-### Sending messages
+Every function first checks the address is in 0x08..0x77, and returns `I2C_BAD_DATA` without touching the bus if not.
 
-`dp_reset_chain()`, `dp_hello()`, `dp_accept()` and `dp_regenerate()` each fill a small array with the message bytes and pass it to `i2c_write()`. IDs are sent high byte first.
+### Probing an address: `dp_probe()`
 
-For example, `dp_accept(0x3AC7, 2)` writes `A1 3A C7 02` to address 0x2F.
-
-### Reading and checking a reply: `dp_read_reply()`
-
-1. Reads 8 bytes from 0x2F.
-2. Calls `reply_is_valid()`, which checks that:
-   - each of the first four bytes XORed with its complement equals 0xFF
-   - the flag is `REPLY_FLAG_SEEN` or `REPLY_FLAG_NEW`
-3. If the reply is valid, copies the flag, ID and type into `*reply` and returns `I2C_OK`.
-4. If it isn't valid, reads again, up to `REPLY_RETRIES` (3) more times, for 4 reads in total. It then returns `I2C_BAD_DATA`.
-
-A bus error such as a NACK or timeout is returned immediately, without retrying.
-
-This check does not reject the reserved IDs 0x0000 and 0xFFFF, or check that the input type is valid. Any such check is left to the calling code.
+Calls `i2c_write()` with no data bytes, so the bus carries START, the address with the write bit, and STOP. A board with that address acknowledges; with no board, the address gets a NACK and `i2c_write()` returns `I2C_NACK` after sending STOP. No bus recovery runs for a NACK, which matters because most addresses in a scan are empty.
 
 ### Reading board information: `dp_read_info()`
 
@@ -47,7 +34,9 @@ Reads 5 bytes in one transaction, starting at `REG_INPUT_TYPE`, and relies on th
 | 0 | `REG_INPUT_TYPE` | `info->type` |
 | 1 | `REG_INPUT_COUNT` | `info->count` |
 | 2 | `REG_FW_VERSION` | `info->fw_version` |
-| 3, 4 | `REG_ID_HI`, `REG_ID_LO` | `info->id` |
+| 3, 4 | `REG_ID_HI`, `REG_ID_LO` | Checked: must be 0x00 and the address being read. `REG_ID_LO` goes in `info->address`. |
+
+It returns `I2C_BAD_DATA` if the ID bytes don't match the address or the input type isn't 1 to 4. That catches a garbled read and a board answering for an address it doesn't own.
 
 ### Reading one input's current value: `dp_read_snapshot()`
 
@@ -85,4 +74,4 @@ For example, one event (key 5 pressed) looks like this, with the motherboard's r
 
 After a bus error, the caller must still process the first `*count` events, because the daughter has already removed them. An event that was not confirmed stays on the daughter and is sent again on the next poll.
 
-Events carry no integrity check, unlike the HELLO reply. If the motherboard's ACK after a value byte gets corrupted on the bus, the daughter sends that event again, so it arrives twice. A repeated key event does little harm, but a repeated encoder count would add an extra step.
+Events carry no integrity check. If the motherboard's ACK after a value byte gets corrupted on the bus, the daughter sends that event again, so it arrives twice. A repeated key event does little harm, but a repeated encoder count would add an extra step.

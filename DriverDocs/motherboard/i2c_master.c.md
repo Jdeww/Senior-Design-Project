@@ -58,7 +58,7 @@ Only the low byte of `g_ms` is used. A single byte can't change partway through 
 | `i2c_receive()` | Sets `RCEN`, waits, then reads `SSP1BUF` |
 | `i2c_acknowledge()` | Sets `ACKDT` (0 = ACK, 1 = NACK), then `ACKEN` |
 
-The address byte is the 7-bit address shifted left, with the lowest bit set for a read. For example, position 2 (0x32) becomes 0x64 for a write and 0x65 for a read.
+The address byte is the 7-bit address shifted left, with the lowest bit set for a read. For example, a board at 0x22 becomes 0x44 for a write and 0x45 for a read.
 
 ### Transactions
 
@@ -78,7 +78,7 @@ Each transaction stops at the first failure and passes the status to `i2c_abort(
 - **NACK:** sends STOP and returns `I2C_NACK`. A NACK means SDA was free, so the bus isn't stuck. If that STOP fails, it falls through to recovery.
 - **Anything else:** runs `i2c_bus_recover()`. It returns the original error if recovery works, or `I2C_BUS_STUCK` if not.
 
-Recovery doesn't run on a NACK because HELLO gets one at the end of the chain every 100 ms during normal operation. The keystroke diagram shows recovery on "NACK or timeout", so the code differs from the diagram here.
+Recovery doesn't run on a NACK because the address scan gets one for every empty address during normal operation. A probe is `i2c_write()` with no data bytes: START, address + W, STOP.
 
 ### Freeing a stuck bus: `i2c_bus_recover()`
 

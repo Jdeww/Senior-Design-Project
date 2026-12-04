@@ -1,11 +1,11 @@
 /*
- * i2c_slave.h - MSSP I2C slave, handshake state machine, chain gate, register
+ * i2c_slave.h - MSSP I2C slave on the board's fixed address, with the register
  * map and event FIFO.
  *
  * Wiring it into the firmware:
- *   - call i2c_slave_init() at boot, then set RCONbits.IPEN and enable interrupts
+ *   - call i2c_slave_init() at boot with the address from config_load(), then
+ *     set RCONbits.IPEN and enable interrupts
  *   - in the high-priority ISR: if (PIR1bits.SSPIF) i2c_slave_isr();
- *   - call i2c_slave_task() on every main loop pass
  *
  * Registers auto-increment during a read, so several can be read in one
  * transaction. The event stream only runs when a read starts at REG_EVENTS.
@@ -19,9 +19,9 @@
 
 #define I2C_SLAVE_SNAPSHOT_COUNT    SNAPSHOT_MAX
 
-void i2c_slave_init(uint8_t input_type, uint8_t input_count);
+/* address is the 7-bit address, 0x08..0x77. */
+void i2c_slave_init(uint8_t address, uint8_t input_type, uint8_t input_count);
 void i2c_slave_isr(void);
-void i2c_slave_task(void);
 
 /* Main loop only. Returns false if the FIFO is full and the event was not queued. */
 bool i2c_slave_push_event(uint8_t index, uint8_t value);

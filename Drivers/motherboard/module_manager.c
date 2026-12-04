@@ -1,7 +1,7 @@
 /*
  * module_manager.c - See module_manager.h.
  *
- * Two rules keep the PC's view consistent:
+ * Three rules keep the PC's view consistent:
  *
  * - A board is only polled once it has been announced, so the PC always gets its
  *   attach report before any of its events.
@@ -9,30 +9,31 @@
  * - Events are only read when the queue has room for them. Otherwise they wait in
  *   the daughter's FIFO, so a slow PC does not lose them. Polling continues with
  *   room for none, because the poll is also how a dropped board is noticed.
+ *
+ * - A lost board is only removed once its releases and detach report all fit in
+ *   the queue, so nothing already queued is ever thrown away.
  */
 #include "motherboard/module_manager.h"
 #include "motherboard/chain.h"
-#include "motherboard/daughter_db.h"
 #include "motherboard/daughter_protocol.h"
 #include "motherboard/report_queue.h"
 #include "common/protocol.h"
 #include "common/system_tick.h"
 
-#define MAX_HELD_REPORTS    (CHAIN_MAX_POSITIONS * 8u)
+#define MAX_HELD_INPUTS     8u
 
-/* A restart must always fit: held key releases, a detach per board, chain reset. */
-#if REPORT_QUEUE_DEPTH < (MAX_HELD_REPORTS + CHAIN_MAX_POSITIONS + 1u)
-    #error "module_manager: report queue is too small for a chain restart"
+/* Removing a board must be able to fit: a release per held input and a detach. */
+#if REPORT_QUEUE_DEPTH < (MAX_HELD_INPUTS + 1u)
+    #error "module_manager: report queue is too small to remove a board"
 #endif
 
-static uint8_t  s_held[CHAIN_MAX_POSITIONS];        /* one bit per held input   */
-static uint8_t  s_failures[CHAIN_MAX_POSITIONS];    /* failed polls in a row    */
-static uint8_t  s_announced;                        /* boards the PC knows about */
+static uint8_t  s_held[MAX_SLOTS];          /* one bit per held input     */
+static uint8_t  s_failures[MAX_SLOTS];      /* failed polls in a row      */
+static bool     s_announced[MAX_SLOTS];     /* the PC knows about it      */
 static bool     s_complete_due;
-static bool     s_needs_enumerating;
-static bool     s_replay_due;                       /* PC asked to list modules */
+static bool     s_replay_due;               /* PC asked to list modules   */
 static uint16_t s_last_poll;
-static uint16_t s_last_hello;
+static uint16_t s_last_scan;
 
 static dp_event_t s_events[EVENT_FIFO_DEPTH];
 
@@ -44,174 +45,160 @@ static uint8_t snapshots_to_send(const chain_board_t *board)
     return (board->input_count < SNAPSHOT_MAX) ? board->input_count : SNAPSHOT_MAX;
 }
 
-/* Sends an attach report for each new board, followed by the current state of its
- * sliders and switches so the PC starts in sync. A board waits until all of its
- * reports fit. */
+static void reset_slot_state(uint8_t slot)
+{
+    s_held[slot - 1u] = 0u;
+    s_failures[slot - 1u] = 0u;
+    s_announced[slot - 1u] = false;
+}
+
+/* Sends an attach report for each board the PC doesn't know about yet, followed
+ * by the current state of its sliders and switches so the PC starts in sync. A
+ * board waits until all of its reports fit. */
 static void announce_boards(void)
 {
     const chain_board_t *board;
     uint8_t snapshots;
-    uint8_t position;
+    uint8_t slot;
     uint8_t value;
     uint8_t i;
 
-    while (s_announced < chain_count()) {
-        position = (uint8_t)(s_announced + 1u);
-        board = chain_get(position);
+    for (slot = 1u; slot <= MAX_SLOTS; slot++) {
+        board = chain_get(slot);
+        if ((board == 0) || s_announced[slot - 1u]) {
+            continue;
+        }
         snapshots = snapshots_to_send(board);
         if (report_queue_free() < (uint8_t)(snapshots + 1u)) {
             return;
         }
-
-        (void)report_push_attach(position, board->id, board->type, board->input_count);
+        (void)report_push_attach(slot, board->address, board->type, board->input_count);
         for (i = 0u; i < snapshots; i++) {
-            if (dp_read_snapshot(position, i, &value) == I2C_OK) {
-                (void)report_push_input(position, i, value);
+            if (dp_read_snapshot(board->address, i, &value) == I2C_OK) {
+                (void)report_push_input(slot, i, value);
             }
         }
-        s_announced = position;
+        s_announced[slot - 1u] = true;
     }
 
+    /* Only reached once every board in the table has been announced. */
     if (s_complete_due && (report_queue_free() > 0u)) {
         (void)report_push_chain_complete(chain_count());
         s_complete_due = false;
     }
 }
 
-static void run_enumeration(void)
+/* Remembers which inputs are held, so they can be released if the board drops out.
+ * Only key switches and encoder buttons (odd encoder indices) are held. Sliders and
+ * cockpit switches stay where they are set, and an encoder's detent count (even
+ * index) isn't a pressed state. */
+static void track_held(uint8_t slot, uint8_t type, uint8_t index, uint8_t value)
 {
-    uint8_t i;
+    uint8_t mask;
 
-    for (i = 0u; i < CHAIN_MAX_POSITIONS; i++) {
-        s_held[i] = 0u;
-        s_failures[i] = 0u;
+    if (index >= MAX_HELD_INPUTS) {
+        return;
     }
-    s_announced = 0u;
-
-    s_needs_enumerating = !chain_enumerate();
-    s_complete_due = !s_needs_enumerating;
+    if ((type == INPUT_TYPE_KEYS)
+            || ((type == INPUT_TYPE_ENCODER) && (index < INPUT_COUNT_ENCODER)
+                && ENCODER_IDX_IS_BUTTON(index))) {
+        mask = (uint8_t)(1u << index);
+        if (value != 0u) {
+            s_held[slot - 1u] |= mask;
+        } else {
+            s_held[slot - 1u] &= (uint8_t)~mask;
+        }
+    }
 }
 
-/* Tells the PC the layout is going away, then rebuilds it. Queued reports are only
- * dropped if there's no room, because the chain reset replaces what they describe
- * and the slider and switch states are sent again afterward. */
-static void restart_chain(void)
+/* Releases the board's held inputs, sends a detach report and frees the slot.
+ * Returns false, changing nothing, if those reports don't fit yet. */
+static bool remove_board(uint8_t slot, const chain_board_t *board)
 {
-    uint8_t needed = 1u;    /* the chain reset */
-    uint8_t position;
-    uint8_t held;
+    uint8_t held = s_held[slot - 1u];
+    uint8_t needed = 1u;    /* the detach */
     uint8_t bit;
 
-    for (position = 1u; position <= s_announced; position++) {
-        held = s_held[position - 1u];
-        while (held != 0u) {
-            needed = (uint8_t)(needed + (held & 1u));
-            held >>= 1;
-        }
-        if (s_failures[position - 1u] >= NACK_LIMIT) {
+    for (bit = 0u; bit < MAX_HELD_INPUTS; bit++) {
+        if ((held & (uint8_t)(1u << bit)) != 0u) {
             needed++;
         }
     }
     if (report_queue_free() < needed) {
-        report_queue_clear();
+        return false;
     }
-
-    /* Release every held input on every board, not just the failed one, because
-     * positions are about to change and the PC is clearing its layout. */
-    for (position = 1u; position <= s_announced; position++) {
-        held = s_held[position - 1u];
-        for (bit = 0u; bit < 8u; bit++) {
-            if ((held & (uint8_t)(1u << bit)) != 0u) {
-                (void)report_push_input(position, bit, 0u);
-            }
+    for (bit = 0u; bit < MAX_HELD_INPUTS; bit++) {
+        if ((held & (uint8_t)(1u << bit)) != 0u) {
+            (void)report_push_input(slot, bit, 0u);
         }
     }
-
-    /* Removing a board also cuts off every board behind it, so several can fail. */
-    for (position = 1u; position <= s_announced; position++) {
-        if (s_failures[position - 1u] >= NACK_LIMIT) {
-            (void)report_push_detach(position, chain_get(position)->id);
-        }
-    }
-
-    (void)report_push_chain_reset();
-    run_enumeration();
-}
-
-/* Remembers which inputs are held, so they can be released if the board drops out.
- * Only key switches and the encoder's button are held. Sliders and cockpit switches
- * stay where they are set, and the encoder's detent count isn't a pressed state. */
-static void track_held(uint8_t position, uint8_t type, uint8_t index, uint8_t value)
-{
-    uint8_t mask;
-
-    if (index >= 8u) {
-        return;
-    }
-    if ((type == INPUT_TYPE_KEYS)
-            || ((type == INPUT_TYPE_ENCODER) && (index == ENCODER_IDX_BUTTON))) {
-        mask = (uint8_t)(1u << index);
-        if (value != 0u) {
-            s_held[position - 1u] |= mask;
-        } else {
-            s_held[position - 1u] &= (uint8_t)~mask;
-        }
-    }
+    (void)report_push_detach(slot, board->address);
+    chain_remove(slot);
+    reset_slot_state(slot);
+    return true;
 }
 
 static void poll_boards(void)
 {
+    const chain_board_t *board;
     i2c_status_t status;
-    uint8_t position;
+    uint8_t slot;
     uint8_t room;
     uint8_t count;
-    uint8_t type;
     uint8_t i;
-    bool board_lost = false;
 
-    for (position = 1u; position <= s_announced; position++) {
+    for (slot = 1u; slot <= MAX_SLOTS; slot++) {
+        board = chain_get(slot);
+        if ((board == 0) || !s_announced[slot - 1u]) {
+            continue;
+        }
+
+        /* A board that has already failed too often is only removed, not read. */
+        if (s_failures[slot - 1u] >= NACK_LIMIT) {
+            (void)remove_board(slot, board);
+            continue;
+        }
+
         room = report_queue_free();
         if (room > EVENT_FIFO_DEPTH) {
             room = EVENT_FIFO_DEPTH;
         }
-
-        status = dp_read_events(position, s_events, room, &count);
+        status = dp_read_events(board->address, s_events, room, &count);
 
         /* The daughter has already removed these, even if the read then failed. */
-        type = chain_get(position)->type;
         for (i = 0u; i < count; i++) {
-            track_held(position, type, s_events[i].index, s_events[i].value);
-            (void)report_push_input(position, s_events[i].index, s_events[i].value);
+            track_held(slot, board->type, s_events[i].index, s_events[i].value);
+            (void)report_push_input(slot, s_events[i].index, s_events[i].value);
         }
 
         /* A board unplugged part way through a read can give a timeout or a corrupt
          * count instead of a NACK, so any failure counts. */
         if (status == I2C_OK) {
-            s_failures[position - 1u] = 0u;
+            s_failures[slot - 1u] = 0u;
         } else {
-            s_failures[position - 1u]++;
-            if (s_failures[position - 1u] >= NACK_LIMIT) {
-                board_lost = true;
+            s_failures[slot - 1u]++;
+            if (s_failures[slot - 1u] >= NACK_LIMIT) {
+                (void)remove_board(slot, board);
             }
         }
     }
-
-    if (board_lost) {
-        restart_chain();
-    }
 }
 
-/* Sends the layout to the PC again by re-running the announcing step from the
- * first board. Boards are not polled again until they have been re-announced,
- * which keeps every board's attach report ahead of its events. */
+/* Sends the layout to the PC again by re-announcing every board. Boards are not
+ * polled again until they have been re-announced, which keeps every board's
+ * attach report ahead of its events. */
 static void replay_layout(void)
 {
+    uint8_t slot;
+
     if (!report_push_chain_reset()) {
         return;     /* queue full: try again on the next pass */
     }
     s_replay_due = false;
-    s_announced = 0u;
-    s_complete_due = !s_needs_enumerating;
+    for (slot = 1u; slot <= MAX_SLOTS; slot++) {
+        s_announced[slot - 1u] = false;
+    }
+    s_complete_due = true;
 }
 
 void module_manager_list_modules(void)
@@ -221,21 +208,26 @@ void module_manager_list_modules(void)
 
 void module_manager_init(void)
 {
-    /* If a write fails, the ID still works until the next reset, and the decision
-     * table copes with a database that is out of date. */
-    (void)db_init();
+    uint8_t slot;
 
+    for (slot = 1u; slot <= MAX_SLOTS; slot++) {
+        reset_slot_state(slot);
+    }
     report_queue_clear();
     (void)report_push_chain_reset();
-    run_enumeration();
+
+    chain_init();
+    chain_scan_all();
+    s_complete_due = true;
 
     s_last_poll = tick_now();
-    s_last_hello = s_last_poll;
+    s_last_scan = s_last_poll;
 }
 
 void module_manager_task(void)
 {
     uint16_t now = tick_now();
+    uint8_t slot;
 
     if (s_replay_due) {
         replay_layout();
@@ -247,12 +239,13 @@ void module_manager_task(void)
         poll_boards();
     }
 
-    if ((uint16_t)(now - s_last_hello) >= HELLO_INTERVAL_MS) {
-        s_last_hello = now;
-        if (s_needs_enumerating) {
-            run_enumeration();
-        } else if (chain_append() == CHAIN_ERROR) {
-            restart_chain();
+    /* A few addresses at a time, so a board plugged in later is found within
+     * about one sweep without blocking the loop. */
+    if ((uint16_t)(now - s_last_scan) >= SCAN_INTERVAL_MS) {
+        s_last_scan = now;
+        slot = chain_scan_step(SCAN_PROBES_PER_STEP);
+        if (slot != 0u) {
+            reset_slot_state(slot);     /* announced on the next pass */
         }
     }
 }

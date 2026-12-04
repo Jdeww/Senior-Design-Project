@@ -5,7 +5,7 @@ Interface: [module_manager.h](module_manager.h.md)
 
 ## What it does
 
-Runs the motherboard's chain schedule. It combines three parts from the design: the polling schedule, the event aggregator (which adds the position to each event and tracks held keys), and the module manager (which handles boards dropping out).
+Runs the motherboard's schedule for the daughter boards. It combines three parts from the design: the polling schedule, the event aggregator (which adds the slot to each event and tracks held keys), and the module manager (which handles boards joining and dropping out).
 
 ## Inputs and outputs
 
@@ -13,12 +13,16 @@ The function-level inputs and outputs are listed in [module_manager.h](module_ma
 
 | Direction | Item | Use |
 |---|---|---|
-| Input | `tick_now()` | Timing of polls and HELLOs |
+| Input | `tick_now()` | Timing of polls and the background scan |
 | Input | [daughter_protocol](daughter_protocol.h.md) | Events and slider or switch states from each board |
-| Input and output | [chain](chain.h.md) | Which boards are registered; enumerating and appending |
+| Input and output | [chain](chain.h.md) | Which board is in each slot; scanning and removing |
 | Output | [report_queue](report_queue.h.md) | Every report for the PC |
 
 ## How it works
+
+### Start-up
+
+`module_manager_init()` clears every slot's state, empties the report queue, queues a chain reset, and runs a full address scan with `chain_scan_all()`. The attach reports and chain complete follow on the first `module_manager_task()` call.
 
 ### Schedule
 
@@ -27,41 +31,39 @@ The function-level inputs and outputs are listed in [module_manager.h](module_ma
 | Every call, if the PC asked | Start the list modules replay |
 | Every call | Announce any boards the PC doesn't know about yet |
 | Every 5 ms | Read events from each announced board |
-| Every 100 ms | Look for a new board at the end of the chain, or retry enumeration if the last try failed |
+| Every 5 ms | Probe the next 8 addresses for a newly connected board, so a full sweep takes about 70 ms |
 
 ### Announcing boards
 
-A new board's attach report goes out, followed by its current state if it's a slider or cockpit board, so the PC starts in sync.
+A new board's attach report, `[02][slot][00][address][type][count]`, goes out followed by its current state if it's a slider or cockpit board, so the PC starts in sync. Boards are announced in slot order.
 
 - **A board waits until all of its reports fit in the queue,** so they stay together.
 - **A board isn't polled until it has been announced,** so the PC always gets its attach report before any of its events.
 - **At most `SNAPSHOT_MAX` (8) states are read for each board,** whatever input count it reports, so a bad count can't stall the queue.
 
-After a full enumeration, a chain complete report follows the last attach. A board appended later gets only an attach.
+After the start-up scan and after a list modules replay, a chain complete report follows the last attach. A board found later by the background scan gets only an attach.
 
 ### Listing modules for the PC
 
 The PC's `0x10` command reaches this file through `module_manager_list_modules()`, which only sets a flag. On the next `module_manager_task()` call, `replay_layout()`:
 
 1. Queues a chain reset. If the queue is full, it tries again on the next call.
-2. Sets the announced count back to 0, and marks chain complete as due unless enumeration is still failing.
+2. Marks every board as not announced, and chain complete as due.
 
 The normal announcing step then sends every attach report and the slider and switch states again, followed by chain complete. Nothing happens on the bus apart from re-reading those states.
 
-Boards aren't polled until they're announced again, which keeps each attach report ahead of that board's events. Their events wait on the daughter boards in the meantime.
-
-Held inputs are left as they are. If a board drops out before it's been announced again, no release is sent for its held inputs, but the PC has already cleared its layout with the chain reset.
+Boards aren't polled until they're announced again, which keeps each attach report ahead of that board's events. Their events wait on the daughter boards in the meantime. Held inputs are kept, so a board that drops out later still gets its releases.
 
 ### Polling
 
-For each announced board, in position order:
+For each announced board, in slot order:
 
 1. Works out how many events the report queue has room for, up to 16.
 2. Calls `dp_read_events()` with that limit.
-3. Sends every event received as an input event report and updates the held inputs, even if the read then returned an error, because the daughter has already removed those events.
+3. Sends every event received as `[01][slot][index][value]` and updates the held inputs, even if the read then returned an error, because the daughter has already removed those events.
 4. Clears the board's failure count if the read succeeded, or adds to it if not.
 
-**When the queue is full,** the limit is 0. The poll still happens, because it's also how a dropped board is noticed, but it takes no events. They wait on the daughter, in order, so a slow PC doesn't lose them. If the daughter's own 16-entry queue then fills, its input driver has to handle that.
+**When the queue is full,** the limit is 0. The poll still happens, because it's also how a dropped board is noticed, but it takes no events. They wait on the daughter, in order, so a slow PC doesn't lose them. If the daughter's own 16-entry queue then fills, its input driver holds the changes back until there's room.
 
 ### Held inputs
 
@@ -70,52 +72,35 @@ One bit per input tracks what's currently held on each board:
 | Input | Tracked as held? |
 |---|---|
 | Key switches | Yes |
-| Encoder button (index 1) | Yes |
-| Encoder detent count (index 0) | No, it isn't a pressed state |
+| Encoder buttons (odd indices 1, 3, 5) | Yes |
+| Encoder detent counts (even indices 0, 2, 4) | No, they aren't a pressed state |
 | Sliders and cockpit switches | No, they stay where they're set |
 
 ### When a board drops out
 
-A board counts as lost after `NACK_LIMIT` (2) failed polls in a row, which takes about 10 ms. The pass finishes first, because unplugging a middle board also cuts off every board behind it. `restart_chain()` then queues, in this order:
+A board counts as lost after `NACK_LIMIT` (2) failed polls in a row, which takes about 10 ms. Any failure counts, not only a NACK, because a board unplugged part way through a read can look like a timeout or a corrupt count. `remove_board()` then queues:
 
-1. A release for every held input on **every** board, because positions are about to change
-2. A detach for each board at the limit
-3. A chain reset
+1. A release for each of that board's held inputs
+2. A detach, `[03][slot][00][address]`
 
-It then runs `chain_enumerate()`. The attach reports and chain complete follow through the normal announcing step.
+and frees the slot. **Only that board is affected.** The other boards keep their addresses and slots, so there's no chain reset and nothing is re-registered.
 
-If the queue doesn't have room for those reports, it's emptied first. The chain reset replaces what the dropped reports described, and slider and switch states are sent again afterward. A build-time check confirms that the queue can always hold them.
+A lost board is only removed once all of its reports fit in the queue. Until then it stays in its slot and isn't read, and removal is retried on every poll. Nothing already queued is ever thrown away.
 
-A failed `chain_append()` also triggers a restart, with no detach. If enumeration itself fails, it's retried every 100 ms without sending another chain reset.
-
-### Differences from the summary documents
-
-- **Any failed poll counts toward the limit, not only NACKs.** A board unplugged part way through a read can look like a timeout or a corrupt count.
-- **A detach is sent for each failed board,** where the design describes the single board that stopped answering.
-- **Releases are sent for every board.** The Firmware Driver Summary says to send releases for held keys; this applies that across the chain.
-
-### Known behaviour to be aware of
-
-If a key on a working board is held during a restart, the PC gets a release even though the key is still down, and there's no new press until it's physically released and pressed again.
+A board that's plugged back in is found by the background scan and takes the lowest free slot, which may not be its old one.
 
 ## Testing
 
-The real `module_manager.c`, `report_queue.c`, `chain.c`, `daughter_db.c` and `eeprom.c` were run in the MPLAB X simulator against fake boards that replace `daughter_protocol.c`. All 249 checks passed.
+The real `module_manager.c`, `chain.c` and `report_queue.c` were run in the MPLAB X simulator against fake daughter boards that replace `daughter_protocol.c`. All 49 checks passed.
 
 | Area | What was checked |
 |---|---|
-| Boot | Report order, including a slider's state |
-| Events | The key 5 example from the Firmware Driver Summary |
-| Schedule | 76 to 82 polls of 2 boards in 200 ms, and 2 to 3 HELLOs |
-| Drop-out | One failure is ignored; two restart the chain, with reports in the right order |
-| Middle board unplugged | Detach for every board cut off |
-| Held inputs | Only keys and the encoder button are released |
-| Full queue | Events wait in order with none lost; a dropped board is still noticed and its releases get out |
-| Announcing | Waits for room, no polling before the attach report, and a nonsense input count doesn't stall it |
-| Failed reads | Events already received are forwarded; timeouts count toward the limit |
-| New boards | Attach only, with no reset; a failed append restarts the chain |
-| Enumeration failure | Retries every 100 ms with only one chain reset report |
+| Start-up | All 112 addresses probed; exact report order: chain reset, three attaches in slot order with the slider's two states, chain complete with a count of 3; a board with an invalid type is left out |
+| Events | A key press and an encoder's button and detent count arrive with the right slot, in order |
+| Drop-out | One failed poll is ignored; the second removes the board with a release for its held key, then a detach |
+| Held inputs | An encoder board that drops with its button held gets a release for the button (odd index) but not for the detent count |
+| New boards | A board at 0x10 plugged in later is found within 100 ms, takes the lowest free slot, and is announced with its 4 switch states; another board keeps its slot |
+| List modules | Chain reset, then each board's attach and states in slot order, then chain complete with the right count |
+| Full queue | Events wait on the board; a lost board isn't removed while its detach won't fit, then is removed once there's room |
 
-To confirm that these tests can catch real bugs, they were also run against six copies of this file with a bug added on purpose: wrong failure limit, wrong input type tracked as held, ignoring queue room, no detach, no announcing, and dropping events from a failed read. All six were caught.
-
-**Not tested:** real boards over a real bus, or real USB. The list modules replay was added after these tests and has only been built. The test files aren't in the repository.
+**Not tested:** real boards over a real bus, or real USB. The test files aren't in the repository.

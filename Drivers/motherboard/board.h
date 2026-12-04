@@ -21,9 +21,17 @@
 #define I2C_SCL_LAT     LATBbits.LATB1
 #define I2C_SCL_PORT    PORTBbits.RB1
 
+/* Key switches: 8 keys, key n = RA(n) for n = 0..7, the same layout as a key
+ * daughter board. Each has a 10k pull-up, a 1k series resistor and 0.1 uF to
+ * ground, and reads low when pressed. RA6 and RA7 are free for this because
+ * the clock uses the internal oscillator. Read by keys.c. */
+#define KEYS_PORT       PORTA
+#define KEYS_TRIS       TRISA
+#define KEYS_ANSEL      ANSELA
+
 /* Scope test pin, driven only in builds with BRINGUP_TICK_PIN defined.
- * PLACEHOLDER PIN: RA1 is not from the design documents. Check the schematic
- * before using it, because the test drives this pin as an output. */
+ * PLACEHOLDER PIN: RA1 is key 2. Move this to a pin the schematic leaves free
+ * before running the test with keys fitted. */
 #define BRINGUP_ANS     ANSELAbits.ANSA1
 #define BRINGUP_TRIS    TRISAbits.TRISA1
 #define BRINGUP_LAT     LATAbits.LATA1

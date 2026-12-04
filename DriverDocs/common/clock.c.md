@@ -40,7 +40,7 @@ These are read by the chip at reset, before any code runs.
 | `PBADEN` | `OFF` | PORTB starts digital |
 | `MCLRE` | `ON` | Keeps the reset pin; the board needs a pull-up on it |
 | `STVREN` | `ON` | Resets on a stack overflow instead of running on corrupted |
-| `LVP` | `OFF` | Frees RB5 as I/O, but programming then needs a programmer that supplies high voltage on MCLR |
+| `LVP` | `OFF` | Frees RB5 as I/O. Programming then needs high voltage on MCLR, which the team's PICkit 5 supplies. |
 | `XINST` | `OFF` | XC8 doesn't support the extended instruction set |
 
 | Board setting | Motherboard | Daughter |
